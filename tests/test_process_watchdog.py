@@ -36,9 +36,9 @@ class ProcessWatchdogTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="watchdog-", dir=EVIDENCE))
 
-    def owned(self, code, *, wall=3):
+    def owned(self, code, *, wall=3, clock=time.monotonic):
         return OwnedProcess([sys.executable, "-c", code], cwd=self.base,
-                            budget=JobBudget(BudgetLimits(wall_seconds=wall), started_at=time.monotonic()),
+                            budget=JobBudget(BudgetLimits(wall_seconds=wall), started_at=clock(), clock=clock),
                             stdout_path=self.base / "stdout.log", stderr_path=self.base / "stderr.log",
                             poll_seconds=.01, terminate_grace_seconds=.05)
 
@@ -70,12 +70,27 @@ class ProcessWatchdogTests(unittest.TestCase):
         self.assertTrue(result["observed_descendants_terminal"])
 
     def test_early_root_exit_descendant_still_obeys_parent_wall_budget(self):
+        started = self.base / "descendant.pid"
         marker = self.base / "must-not-finish.txt"
-        child = f"import time; from pathlib import Path; time.sleep(.5); Path({str(marker)!r}).write_text('unexpected')"
-        code = f"import subprocess,sys; subprocess.Popen([sys.executable,'-c',{child!r}])"
-        result = self.owned(code, wall=.2).run()
+        child = f"""
+import os, sys, time
+from pathlib import Path
+while os.getppid() == int(sys.argv[1]):
+    time.sleep(.01)
+pending = Path({str(started.with_suffix('.tmp'))!r})
+pending.write_text(str(os.getpid()))
+pending.rename({str(started)!r})
+time.sleep(30)
+Path({str(marker)!r}).write_text('unexpected')
+"""
+        code = f"import os,subprocess,sys; subprocess.Popen([sys.executable,'-c',{child!r},str(os.getpid())])"
+        # Expire the budget once the orphan is running. Keep a real upper
+        # bound so a broken launcher still terminates the fixture.
+        def clock():
+            return time.monotonic() + (10 if started.exists() else 0)
+        result = self.owned(code, wall=10, clock=clock).run()
         self.assertEqual(result["status"], "timed_out")
-        time.sleep(.55)
+        self.assertFalse(live_process(int(started.read_text())))
         self.assertFalse(marker.exists())
         self.assertFalse(result["cleanup_review_required"])
 
@@ -83,8 +98,10 @@ class ProcessWatchdogTests(unittest.TestCase):
         started_file = self.base / "child-started.json"
         forbidden = self.base / "child-finished-after-parent.txt"
         payload = ("import os,json,time; from pathlib import Path; "
-                   f"Path({str(started_file)!r}).write_text(json.dumps({{'pid':os.getpid(),'watchdog_pid':os.getppid(),'pgid':os.getpgrp()}})); "
-                   f"time.sleep(.7); Path({str(forbidden)!r}).write_text('must not exist')")
+                   f"pending=Path({str(started_file.with_suffix('.tmp'))!r}); "
+                   "pending.write_text(json.dumps({'pid':os.getpid(),'watchdog_pid':os.getppid(),'pgid':os.getpgrp()})); "
+                   f"pending.rename({str(started_file)!r}); "
+                   f"time.sleep(30); Path({str(forbidden)!r}).write_text('must not exist')")
         supervisor = f'''
 import os,sys,time
 from pathlib import Path
@@ -96,19 +113,21 @@ def crash_after_child_started():
     if started.exists(): os._exit(19)
     return False
 owned=OwnedProcess([sys.executable,'-c',{payload!r}],cwd={str(self.base)!r},
-    budget=JobBudget(BudgetLimits(wall_seconds=.2),started_at=time.monotonic()),
+    budget=JobBudget(BudgetLimits(wall_seconds=10),started_at=time.monotonic()),
     cancel_check=crash_after_child_started,poll_seconds=.005,
     stdout_path={str(self.base / 'supervisor-stdout.log')!r},stderr_path={str(self.base / 'supervisor-stderr.log')!r})
 owned.run()
 raise SystemExit(97)
 '''
-        completed = subprocess.run([sys.executable, "-I", "-S", "-c", supervisor], timeout=5,
+        completed = subprocess.run([sys.executable, "-I", "-S", "-c", supervisor], timeout=15,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(completed.returncode, 19, completed.stderr.decode())
         self.assertTrue(started_file.exists(), "payload must actually launch before the supervisor crash")
         started = json.loads(started_file.read_text())
-        time.sleep(.85)
-        observed = {"supervisor_exit": completed.returncode, "job_wall_seconds": .2,
+        deadline = time.monotonic() + 5
+        while (live_process(started["pid"]) or live_process(started["watchdog_pid"])) and time.monotonic() < deadline:
+            time.sleep(.01)
+        observed = {"supervisor_exit": completed.returncode, "job_wall_seconds": 10,
                     "child_started": started, "child_completed_after_supervisor_death": forbidden.exists(),
                     "child_live": live_process(started["pid"]),
                     "watchdog_live": live_process(started["watchdog_pid"]),

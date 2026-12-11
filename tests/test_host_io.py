@@ -1,4 +1,5 @@
 import hashlib,json,os,tempfile,unittest
+import subprocess
 from unittest.mock import patch
 from pathlib import Path
 from hardsurface.io import RuntimeFailure,copy_verified,descriptor,verify_descriptor,checked_path,atomic_json
@@ -23,7 +24,18 @@ class IOTests(unittest.TestCase):
  def test_symlink_refused(self):
   p=self.root/'link';p.symlink_to(self.source)
   with self.assertRaises(RuntimeFailure):checked_path(p)
- def test_guard_actual_tmpfs(self):
+ def test_guard_on_host_filesystem(self):
+  # Containers can have tmpfs for /tmp while / is overlay. Every component
+  # of the protected pathname must be on a qualified filesystem.
+  from hardsurface.linux_file_guard import _LOCAL_FILESYSTEMS
+  types = subprocess.check_output(
+      ['stat', '--file-system', '--format=%t', self.source, *self.source.parents], text=True)
+  if any(int(kind, 16) not in _LOCAL_FILESYSTEMS for kind in types.splitlines()):
+   with self.assertRaisesRegex(RuntimeFailure, 'filesystem .* is not qualified') as caught:
+    with ProtectedInputs([descriptor(self.source)]):
+     self.fail('An unqualified filesystem was accepted')
+   self.assertEqual(caught.exception.code, 'UNSUPPORTED')
+   return
   with ProtectedInputs([descriptor(self.source)]) as guard:guard.check();self.assertFalse(guard.report()['accepted'])
   self.assertTrue(guard.report()['accepted'])
  def test_unsupported_filesystem_guard_refusal(self):

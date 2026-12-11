@@ -141,6 +141,8 @@ class HostSupervisorSafetyTests(unittest.TestCase):
                             self.store.job_dir(self.job["job_id"]), budget, self.store,
                             "never-executed-blender", "cancel-fixture")
             self.assertEqual(caught.exception.code, "CANCELLED")
+            self.assertIn("-noaudio", process.call_args.args[0])
+            self.assertEqual(process.call_args.kwargs["env"]["PULSE_SERVER"], "unix:/dev/null")
             callback = process.call_args.kwargs["cancel_check"]
             self.assertTrue(callable(callback))
             self.assertTrue(callback())
