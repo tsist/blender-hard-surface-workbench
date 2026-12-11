@@ -60,9 +60,12 @@ def worker(payload,job,budget,store,blender,label,*,check_cancel=True):
     atomic_json(path,payload)
     home=job/'isolated';home.mkdir(exist_ok=True)
     env=os.environ.copy();env.update({'HOME':str(home),'XDG_CONFIG_HOME':str(home/'config'),'XDG_CACHE_HOME':str(home/'cache'),'BLENDER_USER_CONFIG':str(home/'blender/config'),'BLENDER_USER_SCRIPTS':str(home/'blender/scripts'),'BLENDER_USER_EXTENSIONS':str(home/'blender/extensions'),'PYTHONNOUSERSITE':'1','PYTHONDONTWRITEBYTECODE':'1','PYTHONPYCACHEPREFIX':str(home/('unused-bytecode-'+uuid.uuid4().hex)),'OMP_NUM_THREADS':'2'})
+    # Device probing can create a PulseAudio runtime symlink even with -noaudio.
+    # These geometry workers do not need a sound server.
+    env['PULSE_SERVER'] = 'unix:/dev/null'
     threads=int(payload.get('request',{}).get('params',{}).get('budgets',{}).get('cpu_threads',payload.get('request',{}).get('params',{}).get('cpu_threads',2)))
     env['OMP_NUM_THREADS']=str(threads)
-    cmd=[str(blender),'--background','--factory-startup','--disable-autoexec','--threads',str(threads),'--python',str(ROOT/'blender_worker.py'),'--','--payload',str(path)]
+    cmd=[str(blender),'--background','-noaudio','--factory-startup','--disable-autoexec','--threads',str(threads),'--python',str(ROOT/'blender_worker.py'),'--','--payload',str(path)]
     process=OwnedProcess(cmd,cwd=ROOT,budget=budget,cancel_check=(lambda:is_cancelled(store,job.name)) if check_cancel else None,env=env,stdout_path=job/(label+'.log'),stderr_path=job/(label+'-stderr.log'),disk_root=job)
     result=process.run();atomic_json(job/(label+'-process.json'),result)
     if result.get('status')!='succeeded' or result.get('returncode')!=0:
